@@ -1,0 +1,20 @@
+============================= test session starts ==============================
+platform linux -- Python 3.14.8, pytest-9.2.0, pluggy-1.7.0 -- /work/venv/bin/python
+rootdir: /work/maestro-uao
+configfile: pyproject.toml
+plugins: asyncio-1.5.0
+asyncio: mode=Mode.AUTO, debug=False, asyncio_default_fixture_loop_scope=function, asyncio_default_test_loop_scope=function
+collecting ... collected 10 items
+
+tests/distributed/test_artifacts.py::test_upload_list_get_download_roundtrip_with_provenance_and_audit[sqlite] PASSED [ 10%]
+tests/distributed/test_artifacts.py::test_download_is_attachment_only_with_sandbox_csp[sqlite] PASSED [ 20%]
+tests/distributed/test_artifacts.py::test_authorization_negative_paths[sqlite] PASSED [ 30%]
+tests/distributed/test_artifacts.py::test_input_validation_and_declared_digest[sqlite] PASSED [ 40%]
+tests/distributed/test_artifacts.py::test_size_limit_and_tenant_quota[sqlite] PASSED [ 50%]
+tests/distributed/test_artifacts.py::test_store_not_configured_fails_closed[sqlite] PASSED [ 60%]
+tests/distributed/test_artifacts.py::test_integrity_failure_on_read_is_detected_and_audited[sqlite] PASSED [ 70%]
+tests/distributed/test_artifacts.py::test_node_upload_is_fenced_by_current_lease[sqlite] PASSED [ 80%]
+tests/distributed/test_artifacts.py::test_worker_handler_uploads_artifact_end_to_end[sqlite] PASSED [ 90%]
+tests/distributed/test_artifacts.py::test_store_unit_atomic_write_and_digest PASSED [100%]
+
+============================== 10 passed in 3.41s ==============================

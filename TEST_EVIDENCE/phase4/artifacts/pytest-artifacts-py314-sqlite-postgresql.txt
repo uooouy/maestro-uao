@@ -1,0 +1,29 @@
+============================= test session starts ==============================
+platform linux -- Python 3.14.8, pytest-9.2.0, pluggy-1.7.0 -- /work/venv/bin/python
+rootdir: /work/maestro-uao
+configfile: pyproject.toml
+plugins: asyncio-1.5.0
+asyncio: mode=Mode.AUTO, debug=False, asyncio_default_fixture_loop_scope=function, asyncio_default_test_loop_scope=function
+collecting ... collected 19 items
+
+tests/distributed/test_artifacts.py::test_upload_list_get_download_roundtrip_with_provenance_and_audit[sqlite] PASSED [  5%]
+tests/distributed/test_artifacts.py::test_upload_list_get_download_roundtrip_with_provenance_and_audit[postgresql] PASSED [ 10%]
+tests/distributed/test_artifacts.py::test_download_is_attachment_only_with_sandbox_csp[sqlite] PASSED [ 15%]
+tests/distributed/test_artifacts.py::test_download_is_attachment_only_with_sandbox_csp[postgresql] PASSED [ 21%]
+tests/distributed/test_artifacts.py::test_authorization_negative_paths[sqlite] PASSED [ 26%]
+tests/distributed/test_artifacts.py::test_authorization_negative_paths[postgresql] PASSED [ 31%]
+tests/distributed/test_artifacts.py::test_input_validation_and_declared_digest[sqlite] PASSED [ 36%]
+tests/distributed/test_artifacts.py::test_input_validation_and_declared_digest[postgresql] PASSED [ 42%]
+tests/distributed/test_artifacts.py::test_size_limit_and_tenant_quota[sqlite] PASSED [ 47%]
+tests/distributed/test_artifacts.py::test_size_limit_and_tenant_quota[postgresql] PASSED [ 52%]
+tests/distributed/test_artifacts.py::test_store_not_configured_fails_closed[sqlite] PASSED [ 57%]
+tests/distributed/test_artifacts.py::test_store_not_configured_fails_closed[postgresql] PASSED [ 63%]
+tests/distributed/test_artifacts.py::test_integrity_failure_on_read_is_detected_and_audited[sqlite] PASSED [ 68%]
+tests/distributed/test_artifacts.py::test_integrity_failure_on_read_is_detected_and_audited[postgresql] PASSED [ 73%]
+tests/distributed/test_artifacts.py::test_node_upload_is_fenced_by_current_lease[sqlite] PASSED [ 78%]
+tests/distributed/test_artifacts.py::test_node_upload_is_fenced_by_current_lease[postgresql] PASSED [ 84%]
+tests/distributed/test_artifacts.py::test_worker_handler_uploads_artifact_end_to_end[sqlite] PASSED [ 89%]
+tests/distributed/test_artifacts.py::test_worker_handler_uploads_artifact_end_to_end[postgresql] PASSED [ 94%]
+tests/distributed/test_artifacts.py::test_store_unit_atomic_write_and_digest PASSED [100%]
+
+============================== 19 passed in 8.04s ==============================

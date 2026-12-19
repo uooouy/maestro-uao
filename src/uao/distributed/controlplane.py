@@ -20,10 +20,10 @@ from pathlib import Path
 from typing import Any
 
 from .. import __version__
-from . import audit, knowledge
+from . import artifacts, audit, knowledge
 from .auth import AuthError, Principal, authenticate, create_api_token, new_token_id, require, scope_tenant
 from .db import ConflictError, Database, DatabaseUnavailable, loads
-from .http import HTTPError, Raw, Request, Router, make_server, serve_in_thread
+from .http import HTTPError, RAW_TYPE, Raw, Request, Router, make_server, serve_in_thread
 from .migrations import migrate
 from .outbox import Relay, create_subscription, replay_dead_letter
 from .partitions import FencedError
@@ -47,6 +47,8 @@ class ControlPlane:
         scheme = "https" if tls else "http"
         self.url = f"{scheme}://{host}:{self.port}"
         self.svc = Service(db, self.member_id, self.cfg, address=self.url, version=__version__)
+        self.artifacts = (artifacts.ArtifactStore(self.cfg.artifact_dir, max_bytes=self.cfg.artifact_max_bytes)
+                          if self.cfg.artifact_dir else None)
         kw = {"poster": relay_poster} if relay_poster else {}
         self.relay = Relay(db, self.svc.leases, allow_private=self.cfg.allow_private_webhooks,
                            base_backoff=self.cfg.outbox_backoff_s, **kw)
@@ -282,6 +284,15 @@ class ControlPlane:
             self.db, P(q), subject=q.q("subject"), kind=q.q("kind"), min_trust=q.q("min_trust", "untrusted"),
             include_history=q.q("history") == "1", tenant_id=q.q("tenant_id")))
         r("GET", "/v1/dlq", lambda q: svc.dlq(P(q), q.q("status", "OPEN")))
+
+        # artifacts (UAO-X04-001, ADR-0029): raw application/octet-stream uploads, attachment-only downloads
+        r("POST", "/v1/artifacts", self._upload_artifact)
+        r("POST", "/v1/tasks/{task_id}/artifacts", self._upload_task_artifact)
+        r("GET", "/v1/artifacts", lambda q: artifacts.list_artifacts(
+            self.db, P(q), workflow_id=q.q("workflow_id"), task_id=q.q("task_id"), tenant_id=q.q("tenant_id"),
+            limit=int(q.q("limit", "100"))))
+        r("GET", "/v1/artifacts/{artifact_id}", lambda q: artifacts.get(self.db, P(q), q.params["artifact_id"]))
+        r("GET", "/v1/artifacts/{artifact_id}/content", self._artifact_content)
         r("POST", "/v1/dlq/{dl_id}/replay", lambda q: replay_dead_letter(self.db, P(q), int(q.params["dl_id"])))
 
         # admin web console: static assets only; every action goes through the API above (ADR-0013, ADR-0025)
@@ -312,6 +323,29 @@ class ControlPlane:
         audit.record(self.db, actor=p.id, action="token.create", tenant_id=tenant, target=tid,
                      detail={"roles": roles, "principal": b.get("principal")})
         return 201, {"token": tok, "token_id": tid}
+
+    def _require_raw_upload(self, q: Request) -> Principal:
+        p = self.principal(q)  # authenticate first: 401 before 415
+        if q.content_type != RAW_TYPE:
+            raise HTTPError(415, "unsupported_media_type",
+                            "artifact uploads require Content-Type: application/octet-stream")
+        return p
+
+    def _upload_artifact(self, q: Request) -> tuple[int, dict]:
+        return 201, artifacts.upload(
+            self.db, self.artifacts, self._require_raw_upload(q), q.raw, name=q.q("name", ""),
+            media_type=q.q("media_type"), workflow_id=q.q("workflow_id"), tenant_id=q.q("tenant_id"),
+            expected_sha=q.headers.get("x-uao-sha256"), quota=self.cfg.artifact_tenant_quota_bytes)
+
+    def _upload_task_artifact(self, q: Request) -> tuple[int, dict]:
+        return 201, artifacts.upload_for_task(
+            self.db, self.svc, self.artifacts, self._require_raw_upload(q), q.params["task_id"],
+            int(q.q("lease_epoch", "-1")), q.raw, name=q.q("name", ""), media_type=q.q("media_type"),
+            expected_sha=q.headers.get("x-uao-sha256"), quota=self.cfg.artifact_tenant_quota_bytes)
+
+    def _artifact_content(self, q: Request) -> Raw:
+        data, headers = artifacts.content(self.db, self.artifacts, self.principal(q), q.params["artifact_id"])
+        return Raw(data, "application/octet-stream", headers=headers)
 
     def _lease(self, q: Request) -> Any:
         p = self.principal(q)
@@ -443,6 +477,8 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--ready-file", help="write the bound URL to this file once serving")
     ap.add_argument("--ot-grant-key-file", default=os.environ.get("UAO_OT_GRANT_KEY_FILE"),
                     help="HMAC key shared with OT gateways; without it ot.write is refused (fail closed)")
+    ap.add_argument("--artifact-dir", default=os.environ.get("UAO_ARTIFACT_DIR"),
+                    help="directory for the content-addressed artifact store (created 0700; ADR-0029)")
     ap.add_argument("--ui", action="store_true", default=True)
     a = ap.parse_args(argv)
     logging.basicConfig(level=os.environ.get("UAO_LOG_LEVEL", "WARNING"))
@@ -457,7 +493,8 @@ def main(argv: list[str] | None = None) -> int:
         tls = {"cert": a.tls_cert, "key": a.tls_key, "client_ca": a.client_ca}
     cfg = Config(partitions=a.partitions, partition_ttl=a.partition_ttl, node_ttl=a.node_ttl,
                  min_worker_version=a.min_worker_version, allow_private_webhooks=a.allow_private_webhooks,
-                 ot_grant_key=Path(a.ot_grant_key_file).read_bytes().strip() if a.ot_grant_key_file else None)
+                 ot_grant_key=Path(a.ot_grant_key_file).read_bytes().strip() if a.ot_grant_key_file else None,
+                 artifact_dir=a.artifact_dir)
     exts = []
     if a.ui:
         try:

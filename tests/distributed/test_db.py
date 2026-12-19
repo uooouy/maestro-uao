@@ -84,3 +84,53 @@ def test_frozen_transaction_holder_is_aborted_and_locks_released(pg_dsn):
     waited = _t.time() - t0
     assert 0.5 < waited < 5
     assert other.query_one("SELECT owner FROM cp_partitions WHERE part=0")["owner"] == "cp-new"
+
+
+def _artifact_columns(db):
+    if db.dialect == "postgresql":
+        rows = db.query("SELECT column_name AS name FROM information_schema.columns WHERE table_name='artifacts'")
+    else:
+        rows = db.query("PRAGMA table_info(artifacts)")
+    return {r["name"] for r in rows}
+
+
+def _rewind_to_v2(db):
+    """Drop V3's columns/indexes and its version row: the exact schema state of a V2 database."""
+    with db.tx() as c:
+        c.execute("DROP INDEX IF EXISTS ix_artifacts_wf")
+        c.execute("DROP INDEX IF EXISTS ix_artifacts_task")
+        c.execute("ALTER TABLE artifacts DROP COLUMN created_by")
+        c.execute("ALTER TABLE artifacts DROP COLUMN provenance")
+        c.execute("DELETE FROM schema_migrations WHERE version=3")
+
+
+def test_migration_v3_upgrade_from_v2(dsn):
+    db = Database(dsn)
+    migrate(db, partitions=2)
+    _rewind_to_v2(db)
+    assert current_version(db) == 2
+    assert not {"created_by", "provenance"} & _artifact_columns(db)
+    assert migrate(db, partitions=2) == [3]
+    assert current_version(db) == 3
+    assert {"created_by", "provenance"} <= _artifact_columns(db)
+    assert migrate(db, partitions=2) == []
+
+
+def test_migration_v3_rerun_after_crash_between_ddl_and_registration(dsn):
+    """Crash after V3 DDL executed but before the version row: startup must converge, not wedge."""
+    db = Database(dsn)
+    migrate(db, partitions=2)
+    # full DDL present, registration missing (the pre-fix crash window)
+    with db.tx() as c:
+        c.execute("DELETE FROM schema_migrations WHERE version=3")
+    assert migrate(db, partitions=2) == [3]
+    assert {"created_by", "provenance"} <= _artifact_columns(db)
+    assert migrate(db, partitions=2) == []
+    # partial DDL: one column and one index missing, registration missing
+    with db.tx() as c:
+        c.execute("DROP INDEX IF EXISTS ix_artifacts_task")
+        c.execute("ALTER TABLE artifacts DROP COLUMN provenance")
+        c.execute("DELETE FROM schema_migrations WHERE version=3")
+    assert migrate(db, partitions=2) == [3]
+    assert {"created_by", "provenance"} <= _artifact_columns(db)
+    assert migrate(db, partitions=2) == []

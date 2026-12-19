@@ -7,9 +7,12 @@ worker-local configuration (no SSRF via task payloads, no secrets in manifests).
 """
 from __future__ import annotations
 
+import base64
+import binascii
 import ipaddress
 import json
 import os
+import re
 import resource
 import shutil
 import sqlite3
@@ -28,6 +31,52 @@ class HandlerError(Exception):
         self.category = category
         self.retryable = category in ("transient", "timeout", "rate_limited", "unavailable") \
             if retryable is None else retryable
+
+
+_B64_TOKEN = re.compile(rb"[A-Za-z0-9+/=_-]{16,}")
+
+
+def reject_revealed_artifact(data: bytes, revealed, name: str = "", media_type: str = "") -> None:
+    """Refuse an artifact upload carrying a value revealed to the handler (review 3.2, UAO-X04-001).
+
+    The artifact store is unencrypted and downloadable, so a resolved secret must never be
+    persisted through it -- the same guarantee UAO-X09-006 (#20) gives handler output, errors and
+    checkpoints via ``ctx.revealed``. Checked here (before the upload callback) and again in
+    ``Worker._put_artifact`` (before any request), so bypassing ``TaskContext.put_artifact``
+    does not bypass the guard. The name/media type travel to the control plane too, so they are
+    checked as well. Besides the raw UTF-8 bytes this catches simple encodings -- UTF-16, hex,
+    base64/base64url (padded or not, any alignment via token decoding) -- with encoded forms
+    only for values long enough that a match cannot plausibly be coincidence. It is not a
+    defence against compression/encryption/deliberate obfuscation. The error never contains
+    the value or the payload.
+    """
+    data = bytes(data)
+    haystacks = (data, str(name).encode(errors="ignore"), str(media_type).encode(errors="ignore"))
+    raws = [v.encode() if isinstance(v, str) else bytes(v)
+            for v in (revealed or ()) if isinstance(v, (str, bytes, bytearray)) and v]
+    for raw in raws:
+        needles = [raw]
+        if len(raw) >= 4:
+            needles += [raw.decode(errors="ignore").encode("utf-16-le"),
+                        raw.decode(errors="ignore").encode("utf-16-be"),
+                        raw.hex().encode(), raw.hex().upper().encode()]
+        if len(raw) >= 6:  # base64 needle is then >= 8 chars: no plausible coincidence
+            for enc in (base64.b64encode(raw), base64.urlsafe_b64encode(raw)):
+                needles += [enc, enc.rstrip(b"=")]
+        if any(n and any(n in h for h in haystacks) for n in needles):
+            raise HandlerError("artifact contains a revealed secret value; upload refused",
+                               category="permanent", retryable=False)
+    long_raws = [r for r in raws if len(r) >= 8]
+    if long_raws:  # base64/hex of a larger blob containing the value (any alignment/offset)
+        for token in _B64_TOKEN.findall(data):
+            try:
+                decoded = base64.b64decode(token.translate(bytes.maketrans(b"-_", b"+/"))
+                                           + b"=" * (-len(token) % 4), validate=False)
+            except (binascii.Error, ValueError):
+                continue
+            if any(r in decoded for r in long_raws):
+                raise HandlerError("artifact contains a revealed secret value; upload refused",
+                                   category="permanent", retryable=False)
 
 
 class TaskContext:
@@ -73,6 +122,16 @@ class TaskContext:
     def sleep(self, seconds: float) -> None:
         if self.cancelled.wait(seconds):
             raise HandlerError("canceled", category="canceled", retryable=False)
+
+    def put_artifact(self, name: str, data: bytes, media_type: str = "application/octet-stream") -> dict:
+        """Upload an artifact for this task through the node's current lease (UAO-X04-001, ADR-0029)."""
+        if not isinstance(data, (bytes, bytearray)):
+            raise HandlerError("artifact data must be bytes", category="permanent", retryable=False)
+        reject_revealed_artifact(bytes(data), self.revealed, name, media_type)
+        cb = getattr(self, "artifact_cb", None)
+        if cb is None:
+            raise HandlerError("artifact upload unavailable in this context", category="permanent", retryable=False)
+        return cb(self, name, bytes(data), media_type)
 
 
 # ---------------------------------------------------------------- simple handlers
@@ -307,8 +366,16 @@ def sandbox(ctx: TaskContext) -> Any:
             "stderr": p.stderr[-8192:].decode(errors="replace"), "isolation": os.path.basename(cmd[0])}
 
 
+def artifact_write(ctx: TaskContext) -> Any:
+    """Store ``input.content`` (text) as an artifact named ``input.name``; returns its id and digest."""
+    meta = ctx.put_artifact(str(ctx.input.get("name", "output.txt")), str(ctx.input.get("content", "")).encode(),
+                            str(ctx.input.get("media_type", "text/plain")))
+    return {"artifact_id": meta["artifact_id"], "sha256": meta["sha256"], "size": meta["size"]}
+
+
 BUILTIN_HANDLERS: dict[str, Callable[[TaskContext], Any]] = {
     "echo": echo, "sleep": sleep, "flaky": flaky, "fail": fail, "compute": compute, "steps": steps,
     "effect.idempotent": effect_idempotent, "effect.raw": effect_raw,
     "model.chat": model_chat, "model.chat.secondary": model_chat_secondary, "sandbox.exec": sandbox,
+    "artifact.write": artifact_write,
 }

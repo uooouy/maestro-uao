@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import os
 import random
 import re
 import socket
@@ -15,6 +16,12 @@ from typing import Any, Callable
 from urllib.parse import parse_qs, urlsplit
 
 MAX_BODY = 1024 * 1024
+# application/octet-stream bodies (artifact uploads, ADR-0029) are not JSON-parsed and get their own limit.
+MAX_RAW_BODY = int(os.environ.get("UAO_MAX_ARTIFACT_BYTES", str(8 * 1024 * 1024)))
+RAW_TYPE = "application/octet-stream"
+# Artifact upload routes (ADR-0029) take a raw body; a wrong Content-Type there must reach the handler
+# (which answers 415 after authentication), not be JSON-parsed into a 400 or an empty upload.
+RAW_UPLOAD_RE = re.compile(r"/v1/(?:artifacts|tasks/[^/]+/artifacts)")
 
 
 def _reject_constant(name: str) -> Any:
@@ -32,6 +39,8 @@ class Request:
                  peer_cert: dict | None):
         self.method, self.path, self.query, self.headers = method, path, query, headers
         self.body, self.params, self.peer_cert = body, params, peer_cert
+        self.raw: bytes = b""
+        self.content_type: str = ""
 
     def q(self, name: str, default: str | None = None) -> str | None:
         v = self.query.get(name)
@@ -101,11 +110,14 @@ def make_server(host: str, port: int, router: Router, *, on_error: Callable[[Exc
             try:
                 u = urlsplit(self.path)
                 length = int(self.headers.get("Content-Length") or 0)
-                if length > MAX_BODY:
+                ctype = (self.headers.get("Content-Type") or "").split(";")[0].strip().lower()
+                is_raw = ctype == RAW_TYPE
+                is_raw_upload = method == "POST" and RAW_UPLOAD_RE.fullmatch(u.path) is not None
+                if length < 0 or length > (MAX_RAW_BODY if (is_raw or is_raw_upload) else MAX_BODY):
                     raise HTTPError(413, "payload_too_large")
                 raw = self.rfile.read(length) if length else b""
                 body = None
-                if raw:
+                if raw and not is_raw and not is_raw_upload:
                     try:
                         # parse_constant rejects NaN/Infinity/-Infinity: not JSON, and storing
                         # them would break strict-JSON persistence (db.dumps allow_nan=False).
@@ -123,6 +135,9 @@ def make_server(host: str, port: int, router: Router, *, on_error: Callable[[Exc
                     peer = None
                 req = Request(method, u.path, parse_qs(u.query), {k.lower(): v for k, v in self.headers.items()},
                               body, params, peer)
+                req.content_type = ctype
+                if is_raw:
+                    req.raw = raw
                 out = fn(req)
                 status = 200
                 if isinstance(out, tuple):
@@ -192,9 +207,12 @@ class Client:
                 self.ctx.load_cert_chain(cert, key)
 
     def request(self, method: str, path: str, body: Any = None, *, headers: dict | None = None,
-                timeout: float | None = None) -> Any:
-        data = None if body is None else json.dumps(body).encode()
-        hdrs = {"Content-Type": "application/json", **(headers or {})}
+                timeout: float | None = None, raw: bytes | None = None) -> Any:
+        if raw is not None:
+            data, ctype = raw, RAW_TYPE
+        else:
+            data, ctype = (None if body is None else json.dumps(body).encode()), "application/json"
+        hdrs = {"Content-Type": ctype, **(headers or {})}
         if self.token:
             hdrs["Authorization"] = f"Bearer {self.token}"
         last: Exception | None = None

@@ -142,9 +142,36 @@ CREATE TABLE IF NOT EXISTS plans (
   validation TEXT NOT NULL, created_by TEXT, created_at {TS}, workflow_id TEXT, plan_hash TEXT NOT NULL);
 """
 
+# V3 is applied by _apply_v3(), not as a plain script: ADD COLUMN has no IF NOT EXISTS on SQLite, so a
+# crash after the DDL but before the version row was recorded used to make every later startup fail with
+# "duplicate column". _apply_v3 checks column existence per dialect and runs DDL + version registration in
+# one transaction, so re-running after any partial crash converges instead of wedging the control plane.
+V3_COLUMNS = ("created_by", "provenance")
+V3_INDEXES = (
+    "CREATE INDEX IF NOT EXISTS ix_artifacts_wf ON artifacts(tenant_id, workflow_id, created_at)",
+    "CREATE INDEX IF NOT EXISTS ix_artifacts_task ON artifacts(tenant_id, task_id)",
+)
+
+
+def _apply_v3(db: Database, c) -> None:
+    """Idempotent V3 DDL inside the caller's transaction (see V3_COLUMNS note above)."""
+    if db.dialect == "postgresql":
+        for col in V3_COLUMNS:
+            c.execute(f"ALTER TABLE artifacts ADD COLUMN IF NOT EXISTS {col} TEXT")
+    else:
+        have = {r["name"] for r in c.execute("PRAGMA table_info(artifacts)").all()}
+        for col in V3_COLUMNS:
+            if col not in have:
+                c.execute(f"ALTER TABLE artifacts ADD COLUMN {col} TEXT")
+    for stmt in V3_INDEXES:
+        c.execute(stmt)
+
+
 MIGRATIONS: list[tuple[int, str, object]] = [
     (1, "core distributed state", lambda d: V1.format(**_TYPES[d]) + AUDIT_GUARD[d]),
     (2, "enterprise, human tasks, planning, task policies", lambda d: V2.format(**_TYPES[d])),
+    # V3 DDL is dialect-checked and transactional (_apply_v3); the script slot is unused for it.
+    (3, "artifact provenance (UAO-X04-001)", None),
 ]
 
 
@@ -162,6 +189,18 @@ def migrate(db: Database, *, partitions: int = 16) -> list[int]:
         done = {r["version"] for r in db.query("SELECT version FROM schema_migrations")}
         for version, name, sql in MIGRATIONS:
             if version in done:
+                continue
+            if version == 3:
+                # DDL + version row in one transaction (atomic registration), with per-dialect column
+                # checks so a legacy partial application (DDL done, version row missing) also converges.
+                # SQLite: BEGIN IMMEDIATE serializes concurrent migrators; PostgreSQL: the session
+                # advisory lock above plus transactional DDL.
+                with db.tx(lock=True) as c:
+                    if c.execute("SELECT 1 FROM schema_migrations WHERE version=?", (version,)).one() is None:
+                        _apply_v3(db, c)
+                        c.execute("INSERT INTO schema_migrations(version, name, applied_at) VALUES (?,?,?)",
+                                  (version, name, time.time()))
+                        applied.append(version)
                 continue
             db.execute_script(sql(db.dialect))  # type: ignore[operator]
             with db.tx(lock=True) as c:

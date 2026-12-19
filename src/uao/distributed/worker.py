@@ -17,6 +17,7 @@ discarded locally (the new holder's result is authoritative).
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import logging
 import os
@@ -25,12 +26,13 @@ import sqlite3
 import sys
 import threading
 import time
+import urllib.parse
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable
 
 from .. import __version__
-from .handlers import BUILTIN_HANDLERS, HandlerError, TaskContext
+from .handlers import BUILTIN_HANDLERS, HandlerError, TaskContext, reject_revealed_artifact
 from .http import Client, HTTPError
 from .limits import MAX_LEASE_RENEW_INTERVAL_S
 from .secret_provider import SecretProvider, scrub
@@ -270,7 +272,11 @@ class Worker:
                                  name=f"task-{task['task_id']}").start()
 
     def _execute(self, task: dict) -> None:
+        # Semantic union of #20 and #21: secret_provider makes ctx.secret() populate
+        # ctx.revealed, artifact_cb is the upload path that (with put_artifact) refuses
+        # any artifact carrying a revealed value. Dropping either line breaks one side.
         ctx = TaskContext(task, checkpoint_cb=self._checkpoint, secret_provider=self.secrets)
+        ctx.artifact_cb = self._put_artifact
         with self._lock:
             self.running[task["task_id"]] = ctx
         renew_stop = threading.Event()
@@ -323,6 +329,30 @@ class Worker:
             except ConnectionError:
                 # partitioned: keep working; the report is buffered and forwarded later
                 pass
+
+    def _put_artifact(self, ctx: TaskContext, name: str, data: bytes, media_type: str) -> dict:
+        # Re-check here, before any request: TaskContext.put_artifact already refused revealed
+        # values, but a handler reaching this callback directly must not bypass the guard.
+        # Correction to the pre-merge note on this branch: the #20/#21 overlap was NOT merely
+        # textual. On #21 alone nothing populated ctx.revealed, so this guard was inert until
+        # #20's ctx.secret() (via secret_provider= in _execute) became its producer; resolving
+        # _execute by keeping only one side would silently break secrets or artifacts. The
+        # union is semantic and is covered by the real-secret integration test in
+        # tests/distributed/test_artifacts.py.
+        reject_revealed_artifact(data, getattr(ctx, "revealed", ()), name, media_type)
+        q = urllib.parse.urlencode({"lease_epoch": ctx.task["lease_epoch"], "name": name, "media_type": media_type})
+        try:
+            out = self.client.request("POST", f"/v1/tasks/{ctx.task['task_id']}/artifacts?{q}", raw=data,
+                                      headers={"X-UAO-SHA256": hashlib.sha256(data).hexdigest()})
+        except ConnectionError as e:
+            raise HandlerError(f"artifact upload failed: {e}", category="unavailable") from e
+        except HTTPError as e:
+            if e.status == 409:
+                ctx.lease_lost.set()
+            raise HandlerError(f"artifact rejected: {e.code}", category="transient" if e.status >= 500 else
+                               "permanent", retryable=e.status >= 500) from e
+        self.stats["artifacts_uploaded"] = self.stats.get("artifacts_uploaded", 0) + 1
+        return out
 
     def _checkpoint(self, ctx: TaskContext, state: Any) -> None:
         state, n = scrub(state, ctx.revealed)  # same scrub+normalize as task output, before transport

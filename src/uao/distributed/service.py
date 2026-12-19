@@ -74,6 +74,10 @@ class Config:
     # Long-polling lease requests sleep until notified that tasks may have become claimable (ADR-0024) and
     # re-check at least this often as a safety net (e.g. a lost PostgreSQL notification).
     lease_recheck_s: float = 0.5
+    # Artifact blob store (ADR-0029). None => artifact endpoints answer 503 artifacts_not_configured.
+    artifact_dir: str | None = None
+    artifact_max_bytes: int = 8 * 1024 * 1024
+    artifact_tenant_quota_bytes: int = 1024 * 1024 * 1024
     # Event-driven scheduler passes are coalesced to at most one per this interval
     # (UAO-X10-006): a burst of submit/complete wakes becomes one light pass that
     # advances every dirtied workflow, instead of one full pass per event. The
