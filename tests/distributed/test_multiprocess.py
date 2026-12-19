@@ -50,12 +50,15 @@ def test_worker_kill9_reroute_without_duplicate_effects(proc):
     proc.start_cp("cp-b")
     c = proc.client("acme", ["submitter", "operator"])
     victim = proc.start_worker("w-victim", "acme", ["effect.idempotent", "echo"], concurrency=4)
-    ids = submit_batch(c, 30, delay=0.6)
+    # Long in-flight window (1.5 s work, 5 s lease) and kill before starting replacements:
+    # with 0.6 s tasks the victim could finish everything it held while w-2/w-3 enrolled,
+    # leaving nothing to re-route and flaking the rerouted/lost assertions (UAO-X10-008).
+    ids = submit_batch(c, 30, delay=1.5, timeout_s=5.0)
     wait_for(lambda: any(n["node_id"] == victim and n["running"] > 0 for n in c.get("/v1/nodes")), 30,
              msg="victim running tasks")
+    proc.kill("w-victim")  # SIGKILL mid-task: no drain, no report
     proc.start_worker("w-2", "acme", ["effect.idempotent", "echo"], concurrency=3)
     proc.start_worker("w-3", "acme", ["effect.idempotent", "echo"], concurrency=3)
-    proc.kill("w-victim")  # SIGKILL: no drain, no report
     statuses = wait_for(lambda: all_done(c, ids), 120, 0.5, msg="all workflows")
     failed = [c.get(f"/v1/workflows/{w}") for w, s in zip(ids, statuses) if s != "SUCCEEDED"]
     assert not failed, [(f["reason"], [(t["name"], t["error"], t["reason"]) for t in f["tasks"]]) for f in failed]

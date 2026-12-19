@@ -616,6 +616,14 @@ class Service:
                 " JOIN workflows w ON w.workflow_id=t.workflow_id WHERE t.status='READY' AND t.capability IN"
                 f" ({marks}){tenant_clause} AND w.status IN ('RUNNING','COMPENSATING')"
                 f" ORDER BY t.priority DESC, t.created_at LIMIT 64{skip}", args).all()
+            if self.db.dialect == "postgresql":
+                # Serialize quota checks per tenant: the RUNNING counts below are plain
+                # SELECTs, so two concurrent claims could both observe cap_running below
+                # max_running_per_capability and overshoot it (peak == 2 at limit 1,
+                # UAO-X10-008). SQLite needs no lock: BEGIN IMMEDIATE already serializes.
+                # Sorted tenant order keeps multi-tenant claims deadlock-free.
+                for ten in sorted({cand["tenant_id"] for cand in cands}):
+                    c.execute("SELECT pg_advisory_xact_lock(hashtext(?))", (f"uao-claim:{ten}",))
             running_by_tenant: dict[str, int] = {}
             for cand in cands:
                 if len(out) >= room:

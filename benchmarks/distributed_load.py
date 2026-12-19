@@ -246,6 +246,18 @@ def main(argv: list[str] | None = None) -> int:
             killed: dict = {}
 
             def kill_one() -> None:
+                # Kill only while w-0 actually holds a lease, so orphaned_tasks >= 1 is
+                # deterministic rather than a race against task completion (UAO-X10-008).
+                # Bounded: if no task is running within 10 s, kill anyway and say so.
+                deadline = time.time() + 10.0
+                killed["waited_for_running"] = False
+                while time.time() < deadline:
+                    n = db.query_one("SELECT COUNT(*) AS n FROM tasks WHERE lease_owner=? AND status='RUNNING'",
+                                     (nodes[0],))["n"]
+                    if n:
+                        killed["waited_for_running"] = True
+                        break
+                    time.sleep(0.02)
                 killed["at"] = time.time()
                 pc.kill("w-0")
 
@@ -261,6 +273,7 @@ def main(argv: list[str] | None = None) -> int:
                                     "rss_mb": after[n]["rss_mb"]} for n in pc.procs}
             if killed:
                 res["recovery"] = recovery(db, nodes[0], killed["at"])
+                res["recovery"]["waited_for_running"] = killed.get("waited_for_running", False)
                 # keep capacity constant for later steps: replace the killed worker with a fresh node
                 pc.start_worker("w-0r", "bench", ["sleep", "echo"], concurrency=a.concurrency)
                 res["replacement_worker"] = "w-0r"
